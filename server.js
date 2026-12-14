@@ -66,14 +66,57 @@ function isAuthorized(req) {
   return auth === `Bearer ${CONTROL_API_KEY}`;
 }
 
-function getBotFilePath(botId) {
+function normalizeLanguage(lang, code = "") {
+  const clean = String(lang || "").trim().toLowerCase();
+  if (clean === "py" || clean === "python" || clean === "python3") return "python";
+  if (clean === "js" || clean === "javascript" || clean === "node" || clean === "nodejs") return "js";
+
+  // Auto-detect fallback if not explicitly passed
+  if (/\bfrom\s+discord\b|\bimport\s+discord\b|\bdef\s+\w+\s*\(/.test(code)) {
+    return "python";
+  }
+  return "js";
+}
+
+function getBotFilePath(botId, language = "js") {
   const safeName = String(botId).replace(/[^a-zA-Z0-9_-]/g, "_") || "bot";
-  return path.join(DYNAMIC_DIR, `${safeName}.js`);
+  const ext = language === "python" ? "py" : "js";
+  return path.join(DYNAMIC_DIR, `${safeName}.${ext}`);
+}
+
+function removeBotFiles(botId) {
+  for (const ext of ["js", "py"]) {
+    const filePath = getBotFilePath(botId, ext === "py" ? "python" : "js");
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  }
+}
+
+function getSpawnCommand(language, filePath) {
+  if (language === "python") {
+    return {
+      cmd: process.env.PYTHON_BIN || "python3",
+      args: ["-u", filePath],
+    };
+  }
+  return {
+    cmd: process.execPath,
+    args: [filePath],
+  };
 }
 
 function classifyLogLine(text, isStderr = false) {
   const lower = text.toLowerCase();
-  if (isStderr || lower.includes("error") || lower.includes("err!") || lower.includes("unhandled") || lower.includes("exception")) {
+  if (
+    isStderr ||
+    lower.includes("error") ||
+    lower.includes("err!") ||
+    lower.includes("unhandled") ||
+    lower.includes("exception") ||
+    lower.includes("traceback") ||
+    lower.includes("modulenotfounderror")
+  ) {
     return "error";
   }
   if (lower.includes("warn")) {
@@ -161,15 +204,20 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
     throw new Error("Bot code is empty");
   }
 
+  const language = normalizeLanguage(botData.language, code);
+
   if (isChildAlive(botId)) {
     await stopBotProcess(botId, "restarting");
   }
 
-  const filePath = getBotFilePath(botId);
+  // Ensure stale file of opposite extension doesn't linger
+  removeBotFiles(botId);
+  const filePath = getBotFilePath(botId, language);
   fs.writeFileSync(filePath, code, "utf8");
 
   const childEnv = {
     ...process.env,
+    PYTHONUNBUFFERED: "1",
     ...(botData.envVars && typeof botData.envVars === "object" ? botData.envVars : {}),
   };
 
@@ -178,7 +226,8 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
   }
   const rt = runtimeMap.get(botId);
 
-  const child = spawn(process.execPath, [filePath], {
+  const { cmd, args } = getSpawnCommand(language, filePath);
+  const child = spawn(cmd, args, {
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -216,6 +265,7 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
   const nextRestarts = (botData.restartsCount || 0) + (isRestart || isRedeploy ? 1 : 0);
 
   await updateDoc(ref, {
+    language,
     status: "running",
     startedAt,
     updatedAt: startedAt,
@@ -223,10 +273,11 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
   });
 
   const actionLabel = isRedeploy ? "Redeployed & Started" : isRestart ? "Restarted" : "Started";
-  appendBotLog(botId, `${actionLabel} (PID ${child.pid})`);
+  appendBotLog(botId, `${actionLabel} [${language.toUpperCase()}] (PID ${child.pid})`);
 
   return {
     botId,
+    language,
     pid: child.pid,
     status: "running",
     startedAt,
@@ -271,11 +322,11 @@ async function compute30DayUptime(botId, currentRunning) {
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
+    runtimes: ["js", "python"],
     timestamp: nowIso(),
   });
 });
 
-// List all bots with live status, 30-day uptime, and console summary
 app.get("/bots", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -299,6 +350,7 @@ app.get("/bots", async (req, res) => {
       list.push({
         id: botId,
         name: data.name || botId,
+        language: normalizeLanguage(data.language, data.code || ""),
         status: effectiveStatus,
         pid: alive ? rt.child.pid : null,
         createdAt: data.createdAt || null,
@@ -318,7 +370,6 @@ app.get("/bots", async (req, res) => {
   }
 });
 
-// Single Bot Details (includes code, envVars, 30-day uptime, console logs)
 app.get("/bots/:botId", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -347,6 +398,7 @@ app.get("/bots/:botId", async (req, res) => {
       bot: {
         id: botId,
         name: data.name || botId,
+        language: normalizeLanguage(data.language, data.code || ""),
         status: effectiveStatus,
         pid: alive ? rt.child.pid : null,
         code: data.code || "",
@@ -366,26 +418,27 @@ app.get("/bots/:botId", async (req, res) => {
   }
 });
 
-// Create New Bot (generates unique ID, saves to Firestore, optionally starts)
 app.post("/bots", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
   try {
-    const { name, code, envVars, autoStart = true } = req.body || {};
+    const { name, code, language, envVars, autoStart = true } = req.body || {};
     if (!code || !String(code).trim()) {
       return res.status(400).json({ error: "Bot code is required" });
     }
 
     const botId = generateBotId();
     const createdAt = nowIso();
+    const resolvedLang = normalizeLanguage(language, String(code));
     const cleanEnv =
       envVars && typeof envVars === "object" && !Array.isArray(envVars) ? envVars : {};
 
     const record = {
       id: botId,
       name: String(name || botId).trim(),
+      language: resolvedLang,
       code: String(code),
       envVars: cleanEnv,
       status: "stopped",
@@ -396,7 +449,7 @@ app.post("/bots", async (req, res) => {
     };
 
     await setDoc(doc(botsCol, botId), record);
-    appendBotLog(botId, `Bot created in Firestore with ID: ${botId}`);
+    appendBotLog(botId, `Bot created in Firestore with ID: ${botId} (${resolvedLang})`);
 
     let startResult = null;
     if (autoStart) {
@@ -416,7 +469,6 @@ app.post("/bots", async (req, res) => {
   }
 });
 
-// Edit Bot Code & Env Vars (saves to Firestore)
 app.put("/bots/:botId", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -439,6 +491,9 @@ app.put("/bots/:botId", async (req, res) => {
     if (typeof req.body.code === "string") {
       updates.code = req.body.code;
     }
+    if (typeof req.body.language === "string" && req.body.language.trim()) {
+      updates.language = normalizeLanguage(req.body.language, req.body.code ?? existing.code ?? "");
+    }
     if (req.body.envVars && typeof req.body.envVars === "object" && !Array.isArray(req.body.envVars)) {
       updates.envVars = req.body.envVars;
     }
@@ -459,7 +514,6 @@ app.put("/bots/:botId", async (req, res) => {
   }
 });
 
-// Start Bot
 app.post("/bots/:botId/start", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -473,7 +527,6 @@ app.post("/bots/:botId/start", async (req, res) => {
   }
 });
 
-// Shutdown / Stop Bot
 app.post("/bots/:botId/shutdown", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -494,7 +547,6 @@ app.post("/bots/:botId/shutdown", async (req, res) => {
   }
 });
 
-// Restart Bot
 app.post("/bots/:botId/restart", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -508,7 +560,6 @@ app.post("/bots/:botId/restart", async (req, res) => {
   }
 });
 
-// Redeploy Bot (reload latest Firestore code & env vars and restart)
 app.post("/bots/:botId/redeploy", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -522,7 +573,6 @@ app.post("/bots/:botId/redeploy", async (req, res) => {
   }
 });
 
-// Delete Bot (stop process, remove local file, remove from Firestore)
 app.delete("/bots/:botId", async (req, res) => {
   if (!isAuthorized(req)) {
     return res.status(401).json({ error: "Unauthorized" });
@@ -537,10 +587,7 @@ app.delete("/bots/:botId", async (req, res) => {
     }
 
     await stopBotProcess(botId, "deleted");
-    const filePath = getBotFilePath(botId);
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
+    removeBotFiles(botId);
     runtimeMap.delete(botId);
     await deleteDoc(ref);
 
@@ -562,7 +609,6 @@ async function recordUptimeHeartbeat() {
       const data = docSnap.data();
       let alive = isChildAlive(botId);
 
-      // Koyeb container restart unata passe Firestore eke status="running" thibba bots auto-recover karanawa
       if (!alive && data.status === "running" && data.code) {
         appendBotLog(botId, "Auto-recovering bot after container restart...");
         try {
@@ -582,7 +628,6 @@ async function recordUptimeHeartbeat() {
       });
     }
 
-    // Cleanup records older than 30 days
     const oldQuery = query(uptimeCol, where("checkedAt", "<", cutoffIso), limit(100));
     const oldSnap = await getDocs(oldQuery);
     for (const oldDoc of oldSnap.docs) {
@@ -594,9 +639,7 @@ async function recordUptimeHeartbeat() {
 }
 
 app.listen(PORT, "0.0.0.0", async () => {
-  console.log(`🚀 Clouskee Bot Platform running on port ${PORT}`);
-  // Initial heartbeat & auto-recovery check on boot
+  console.log(`🚀 Clouskee Dual-Runtime Bot Platform (JS + Python) running on port ${PORT}`);
   await recordUptimeHeartbeat();
-  // Every 5 minutes record 30-day uptime check
   setInterval(recordUptimeHeartbeat, 5 * 60 * 1000);
 });
