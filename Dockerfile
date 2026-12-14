@@ -14,5 +14,5 @@ COPY . .
 # Expose port 8000 for Koyeb health checks
 EXPOSE 8000
 
-# Run the bot
-CMD ["python", "main.py"]
+# Run the bot controller
+CMD ["python", "-u", "main.py"]
