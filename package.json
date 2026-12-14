@@ -1,5 +1,5 @@
 {
-  "name": "clouskee discord bot hosting",
+  "name": "clouskee-js-bot-controller",
   "version": "1.0.0",
   "description": "Dynamic Discord bot controller on Koyeb",
   "main": "server.js",
@@ -7,8 +7,11 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.45.0",
+    "axios": "^1.7.7",
     "cors": "^2.8.5",
     "discord.js": "^14.16.3",
+    "dotenv": "^16.4.5",
     "express": "^4.21.1"
   }
 }
