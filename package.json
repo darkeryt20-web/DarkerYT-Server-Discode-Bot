@@ -1,5 +1,5 @@
 {
-  "name": "clouskee-js-bot-controller",
+  "name": "clouskee discord bot hosting",
   "version": "1.0.0",
   "description": "Dynamic Discord bot controller on Koyeb",
   "main": "server.js",
