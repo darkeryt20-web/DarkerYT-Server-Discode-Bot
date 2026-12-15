@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const { initializeApp } = require("firebase/app");
@@ -21,14 +22,19 @@ const {
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "5mb" }));
+app.use(express.json({ limit: "2mb" }));
 
 const PORT = Number(process.env.PORT || 8000);
 const CONTROL_API_KEY = process.env.CONTROL_API_KEY || "";
+const KOYEB_API_TOKEN = process.env.KOYEB_API_TOKEN || "";
 const DYNAMIC_DIR = "/tmp/dynamic_bots";
-const MAX_LOG_LINES = 400;
+const MAX_LOG_LINES = 80;
+const MAX_LOG_LINE_CHARS = 500;
+const UPTIME_QUERY_LIMIT = 800;
 
-fs.mkdirSync(DYNAMIC_DIR, { recursive: true });
+if (fs.existsSync(DYNAMIC_DIR)) {
+  fs.rmSync(DYNAMIC_DIR, { recursive: true, force: true });
+}
 
 // ==================== FIREBASE FIRESTORE INIT ====================
 const firebaseConfig = {
@@ -52,6 +58,23 @@ const uptimeCol = collection(db, "bot_uptime_logs");
 // Runtime process & console buffer: { [botId]: { child, logs: [] } }
 const runtimeMap = new Map();
 
+// Recent HTTP response latency tracker (last 20 requests to save memory)
+const recentResponseTimes = [];
+app.use((req, res, next) => {
+  const start = Date.now();
+  res.on("finish", () => {
+    recentResponseTimes.push({
+      path: req.path,
+      method: req.method,
+      status: res.statusCode,
+      ms: Date.now() - start,
+      at: new Date().toISOString(),
+    });
+    if (recentResponseTimes.length > 20) recentResponseTimes.shift();
+  });
+  next();
+});
+
 function nowIso() {
   return new Date().toISOString();
 }
@@ -71,39 +94,49 @@ function normalizeLanguage(lang, code = "") {
   if (clean === "py" || clean === "python" || clean === "python3") return "python";
   if (clean === "js" || clean === "javascript" || clean === "node" || clean === "nodejs") return "js";
 
-  // Auto-detect fallback if not explicitly passed
   if (/\bfrom\s+discord\b|\bimport\s+discord\b|\bdef\s+\w+\s*\(/.test(code)) {
     return "python";
   }
   return "js";
 }
 
-function getBotFilePath(botId, language = "js") {
-  const safeName = String(botId).replace(/[^a-zA-Z0-9_-]/g, "_") || "bot";
-  const ext = language === "python" ? "py" : "js";
-  return path.join(DYNAMIC_DIR, `${safeName}.${ext}`);
-}
-
 function removeBotFiles(botId) {
+  const safeName = String(botId).replace(/[^a-zA-Z0-9_-]/g, "_") || "bot";
   for (const ext of ["js", "py"]) {
-    const filePath = getBotFilePath(botId, ext === "py" ? "python" : "js");
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
+    const legacyPath = path.join(DYNAMIC_DIR, `${safeName}.${ext}`);
+    if (fs.existsSync(legacyPath)) {
+      fs.unlinkSync(legacyPath);
     }
   }
 }
 
-function getSpawnCommand(language, filePath) {
+function getSpawnCommand(language) {
   if (language === "python") {
     return {
       cmd: process.env.PYTHON_BIN || "python3",
-      args: ["-u", filePath],
+      args: ["-u", "-"],
     };
   }
   return {
     cmd: process.execPath,
-    args: [filePath],
+    args: ["--max-old-space-size=96", "-"],
   };
+}
+
+function buildSanitizedEnv(customEnv) {
+  const env = {
+    ...process.env,
+    PYTHONUNBUFFERED: "1",
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
+  if (customEnv && typeof customEnv === "object" && !Array.isArray(customEnv)) {
+    for (const [k, v] of Object.entries(customEnv)) {
+      if (k && v !== undefined && v !== null) {
+        env[String(k)] = String(v);
+      }
+    }
+  }
+  return env;
 }
 
 function classifyLogLine(text, isStderr = false) {
@@ -136,11 +169,17 @@ function appendBotLog(botId, message, isStderr = false) {
   const lines = clean.split(/\r?\n/);
 
   for (const line of lines) {
-    if (!line.trim()) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const boundedMsg =
+      trimmed.length > MAX_LOG_LINE_CHARS
+        ? trimmed.slice(0, MAX_LOG_LINE_CHARS) + "...(trimmed)"
+        : trimmed;
+
     const entry = {
       time: nowIso(),
-      level: classifyLogLine(line, isStderr),
-      message: line.trim(),
+      level: classifyLogLine(boundedMsg, isStderr),
+      message: boundedMsg,
     };
     rt.logs.push(entry);
     if (rt.logs.length > MAX_LOG_LINES) {
@@ -171,7 +210,7 @@ async function stopBotProcess(botId, nextStatus = "stopped") {
           rt.child.kill("SIGKILL");
         }
         resolve();
-      }, 3000);
+      }, 2500);
       rt.child.once("exit", () => {
         clearTimeout(timer);
         resolve();
@@ -210,29 +249,28 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
     await stopBotProcess(botId, "restarting");
   }
 
-  // Ensure stale file of opposite extension doesn't linger
   removeBotFiles(botId);
-  const filePath = getBotFilePath(botId, language);
-  fs.writeFileSync(filePath, code, "utf8");
 
-  const childEnv = {
-    ...process.env,
-    PYTHONUNBUFFERED: "1",
-    ...(botData.envVars && typeof botData.envVars === "object" ? botData.envVars : {}),
-  };
+  const childEnv = buildSanitizedEnv(botData.envVars);
 
   if (!runtimeMap.has(botId)) {
     runtimeMap.set(botId, { child: null, logs: [] });
   }
   const rt = runtimeMap.get(botId);
 
-  const { cmd, args } = getSpawnCommand(language, filePath);
+  const { cmd, args } = getSpawnCommand(language);
   const child = spawn(cmd, args, {
     env: childEnv,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
   });
 
   rt.child = child;
+
+  child.stdin.on("error", (err) => {
+    appendBotLog(botId, `Stdin error: ${err.message}`, true);
+  });
+  child.stdin.write(code);
+  child.stdin.end();
 
   child.stdout.on("data", (chunk) => {
     appendBotLog(botId, chunk.toString(), false);
@@ -250,7 +288,10 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
     }
     try {
       const currentSnap = await getDoc(ref);
-      if (currentSnap.exists() && !["stopped", "restarting", "redeploying"].includes(currentSnap.data().status)) {
+      if (
+        currentSnap.exists() &&
+        !["stopped", "restarting", "redeploying"].includes(currentSnap.data().status)
+      ) {
         await updateDoc(ref, {
           status: "crashed",
           updatedAt: nowIso(),
@@ -287,7 +328,7 @@ async function startBotFromRecord(botId, { isRestart = false, isRedeploy = false
 
 async function compute30DayUptime(botId, currentRunning) {
   const cutoffMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
-  const q = query(uptimeCol, where("botId", "==", botId), limit(5000));
+  const q = query(uptimeCol, where("botId", "==", botId), limit(UPTIME_QUERY_LIMIT));
   const snapshot = await getDocs(q);
 
   let totalChecks = 0;
@@ -323,6 +364,91 @@ app.get("/health", (req, res) => {
   res.json({
     status: "ok",
     runtimes: ["js", "python"],
+    executionMode: "stdin-db-only-low-ram",
+    timestamp: nowIso(),
+  });
+});
+
+app.get("/koyeb/metrics", async (req, res) => {
+  if (!isAuthorized(req)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  const token = String(req.headers["x-koyeb-token"] || KOYEB_API_TOKEN || "").trim();
+  const timeframe = String(req.query.timeframe || "15m");
+
+  const procMem = process.memoryUsage();
+  const totalSysMem = os.totalmem();
+  const freeSysMem = os.freemem();
+  const usedSysMem = totalSysMem - freeSysMem;
+  const loadAvg1m = os.loadavg()[0] || 0;
+  const cpuCount = Math.max(os.cpus().length, 1);
+  const estimatedCpuPercent = Math.min(100, Number(((loadAvg1m / cpuCount) * 100).toFixed(1)));
+
+  const avgResponseMs =
+    recentResponseTimes.length > 0
+      ? Number(
+          (
+            recentResponseTimes.reduce((acc, r) => acc + r.ms, 0) / recentResponseTimes.length
+          ).toFixed(1)
+        )
+      : null;
+
+  let koyebApiConnected = false;
+  let koyebServices = [];
+  let koyebError = null;
+
+  if (token) {
+    try {
+      const svcResp = await fetch("https://app.koyeb.com/v1/services", {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (svcResp.ok) {
+        const svcJson = await svcResp.json();
+        koyebApiConnected = true;
+        koyebServices = Array.isArray(svcJson.services)
+          ? svcJson.services.map((s) => ({
+              id: s.id,
+              name: s.name,
+              status: s.status,
+              updatedAt: s.updated_at,
+            }))
+          : [];
+      } else {
+        koyebError = `Koyeb API returned ${svcResp.status}`;
+      }
+    } catch (err) {
+      koyebError = err.message;
+    }
+  }
+
+  res.json({
+    source: koyebApiConnected ? "koyeb-api+container" : "container-telemetry",
+    koyebApiConnected,
+    koyebError,
+    timeframe,
+    services: koyebServices,
+    cpu: {
+      percent: estimatedCpuPercent,
+      cores: cpuCount,
+      loadAvg1m: Number(loadAvg1m.toFixed(2)),
+    },
+    memory: {
+      rssMb: Number((procMem.rss / 1024 / 1024).toFixed(1)),
+      heapUsedMb: Number((procMem.heapUsed / 1024 / 1024).toFixed(1)),
+      systemUsedMb: Number((usedSysMem / 1024 / 1024).toFixed(1)),
+      systemTotalMb: Number((totalSysMem / 1024 / 1024).toFixed(1)),
+      systemPercent: Number(((usedSysMem / totalSysMem) * 100).toFixed(1)),
+    },
+    networkResponse: {
+      avgResponseMs,
+      sampleCount: recentResponseTimes.length,
+      recent: recentResponseTimes.slice(-6).reverse(),
+    },
     timestamp: nowIso(),
   });
 });
@@ -334,35 +460,39 @@ app.get("/bots", async (req, res) => {
 
   try {
     const snap = await getDocs(botsCol);
-    const list = [];
+    const list = await Promise.all(
+      snap.docs.map(async (docSnap) => {
+        const data = docSnap.data();
+        const botId = docSnap.id;
+        const alive = isChildAlive(botId);
+        const effectiveStatus = alive
+          ? "running"
+          : data.status === "running"
+            ? "crashed"
+            : data.status || "stopped";
+        const rt = runtimeMap.get(botId);
+        const logs = rt ? rt.logs : [];
+        const errorCount = logs.filter((l) => l.level === "error").length;
+        const warnCount = logs.filter((l) => l.level === "warn").length;
+        const uptime30d = await compute30DayUptime(botId, alive);
 
-    for (const docSnap of snap.docs) {
-      const data = docSnap.data();
-      const botId = docSnap.id;
-      const alive = isChildAlive(botId);
-      const effectiveStatus = alive ? "running" : data.status === "running" ? "crashed" : (data.status || "stopped");
-      const rt = runtimeMap.get(botId);
-      const logs = rt ? rt.logs : [];
-      const errorCount = logs.filter((l) => l.level === "error").length;
-      const warnCount = logs.filter((l) => l.level === "warn").length;
-      const uptime30d = await compute30DayUptime(botId, alive);
-
-      list.push({
-        id: botId,
-        name: data.name || botId,
-        language: normalizeLanguage(data.language, data.code || ""),
-        status: effectiveStatus,
-        pid: alive ? rt.child.pid : null,
-        createdAt: data.createdAt || null,
-        startedAt: data.startedAt || null,
-        updatedAt: data.updatedAt || null,
-        restartsCount: data.restartsCount || 0,
-        envKeys: Object.keys(data.envVars || {}),
-        errorCount,
-        warnCount,
-        ...uptime30d,
-      });
-    }
+        return {
+          id: botId,
+          name: data.name || botId,
+          language: normalizeLanguage(data.language, data.code || ""),
+          status: effectiveStatus,
+          pid: alive ? rt.child.pid : null,
+          createdAt: data.createdAt || null,
+          startedAt: data.startedAt || null,
+          updatedAt: data.updatedAt || null,
+          restartsCount: data.restartsCount || 0,
+          envKeys: Object.keys(data.envVars || {}),
+          errorCount,
+          warnCount,
+          ...uptime30d,
+        };
+      })
+    );
 
     res.json({ bots: list });
   } catch (err) {
@@ -385,7 +515,11 @@ app.get("/bots/:botId", async (req, res) => {
 
     const data = snap.data();
     const alive = isChildAlive(botId);
-    const effectiveStatus = alive ? "running" : data.status === "running" ? "crashed" : (data.status || "stopped");
+    const effectiveStatus = alive
+      ? "running"
+      : data.status === "running"
+        ? "crashed"
+        : data.status || "stopped";
     const rt = runtimeMap.get(botId);
     const logs = rt ? rt.logs : [];
     const uptime30d = await compute30DayUptime(botId, alive);
@@ -623,7 +757,7 @@ async function recordUptimeHeartbeat() {
       await setDoc(doc(uptimeCol, logId), {
         botId,
         up: alive,
-        status: alive ? "running" : (data.status || "stopped"),
+        status: alive ? "running" : data.status || "stopped",
         checkedAt,
       });
     }
