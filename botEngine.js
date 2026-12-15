@@ -4,7 +4,6 @@ const path = require("path");
 const crypto = require("crypto");
 const { doc, getDocs, setDoc, deleteDoc, collection, serverTimestamp } = require("firebase/firestore");
 const { APP_NAME, BOTS_ROOT, COL_BOTS, MAX_LOG_LINES, db } = require("./config");
-const { trimTelemetryHistory } = require("./telemetry");
 
 const botsStore = new Map();
 let lastCleanMs = Date.now();
@@ -222,6 +221,8 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
       BOT_ID: bot.id,
       BOT_NAME: bot.name,
     };
+    // Prevent child bot health servers from colliding with main PORT (8000)
+    delete childEnv.PORT;
 
     bot.manualStop = false;
     const child = spawn(cmd, args, {
@@ -257,7 +258,13 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
       stderrBuf += chunk.toString("utf8");
       const parts = stderrBuf.split(/\r?\n/);
       stderrBuf = parts.pop() || "";
-      for (const line of parts) appendBotLog(bot, "error", line);
+      for (const line of parts) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const isDiscordInfo =
+          trimmed.includes("[INFO ]") || trimmed.includes("[INFO]");
+        appendBotLog(bot, isDiscordInfo ? "info" : "error", line);
+      }
     });
 
     child.on("error", (err) => {
@@ -383,7 +390,6 @@ async function runPeriodicCleanup() {
     const keep = new Set([getDefaultEntryFile(bot.runtime), ".env"]);
     await removeDirContentsExcept(dir, keep);
   }
-  trimTelemetryHistory();
   if (typeof global.gc === "function") {
     try {
       global.gc();
