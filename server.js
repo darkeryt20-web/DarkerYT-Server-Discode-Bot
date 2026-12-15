@@ -6,17 +6,15 @@ const http = require("http");
 const { WebSocketServer } = require("ws");
 
 const { PORT, APP_NAME, CONTROL_API_KEY, ALLOWED_ORIGINS } = require("./config");
-const { computeSystemMetrics } = require("./telemetry");
 const {
   botsStore,
   setBroadcaster,
-  getLastCleanMs,
   loadBotsFromFirebase,
   stopBotProcess,
   syncBotToFirebase,
   runPeriodicCleanup,
 } = require("./botEngine");
-const { createRouter } = require("./routes");
+const { createRouter, buildServerStatus } = require("./routes");
 
 const app = express();
 const server = http.createServer(app);
@@ -81,9 +79,9 @@ wss.on("connection", (ws) => {
   try {
     ws.send(
       JSON.stringify({
-        type: "system_metrics",
+        type: "server_status",
         ts: new Date().toISOString(),
-        payload: { system: computeSystemMetrics(botsStore, getLastCleanMs()) },
+        payload: { server: buildServerStatus() },
       })
     );
   } catch {
@@ -121,15 +119,6 @@ process.on("SIGINT", shutdownGracefully);
   await loadBotsFromFirebase().catch((err) => {
     console.error("[Firebase Initial Load Error]:", err.message);
   });
-
-  computeSystemMetrics(botsStore, getLastCleanMs());
-
-  setInterval(() => {
-    if (wss.clients.size > 0) {
-      const m = computeSystemMetrics(botsStore, getLastCleanMs());
-      broadcastEvent("system_metrics", { system: m });
-    }
-  }, 5000);
 
   setInterval(() => {
     runPeriodicCleanup().catch(() => {});
