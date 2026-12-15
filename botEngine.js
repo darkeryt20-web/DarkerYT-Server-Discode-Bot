@@ -46,26 +46,48 @@ function getUptimePercent30d(bot, nowMs = Date.now()) {
   return Number(pct.toFixed(2));
 }
 
+function classifyLogLevel(hintedLevel, cleanLine) {
+  const upper = cleanLine.toUpperCase();
+
+  if (
+    upper.includes("[ERROR]") ||
+    upper.includes("[CRITICAL]") ||
+    upper.includes("TRACEBACK (MOST RECENT CALL LAST)") ||
+    upper.includes("UNHANDLED") ||
+    upper.includes("EXCEPTION:") ||
+    /\bOSError\b|\bRuntimeError\b|\bTypeError\b|\bValueError\b|\bKeyError\b|\bImportError\b|\bModuleNotFoundError\b/.test(
+      cleanLine
+    )
+  ) {
+    return "error";
+  }
+
+  if (upper.includes("[WARNING]") || upper.includes("[WARN ]") || upper.includes("[WARN]")) {
+    return "warn";
+  }
+
+  if (
+    upper.includes("[INFO ]") ||
+    upper.includes("[INFO]") ||
+    upper.includes("[DEBUG]")
+  ) {
+    return "info";
+  }
+
+  if (hintedLevel === "error") return "error";
+  if (hintedLevel === "warn") return "warn";
+  return "info";
+}
+
 function appendBotLog(bot, level, rawLine) {
   const cleanLine = String(rawLine || "").replace(/\r?\n$/, "");
   if (!cleanLine.trim()) return;
 
-  const upper = cleanLine.toUpperCase();
-  let finalLevel = level;
-  if (
-    finalLevel === "error" ||
-    upper.includes("ERROR") ||
-    upper.includes("TRACEBACK") ||
-    upper.includes("UNHANDLED") ||
-    upper.includes("EXCEPTION")
-  ) {
-    finalLevel = "error";
+  const finalLevel = classifyLogLevel(level, cleanLine);
+  if (finalLevel === "error") {
     bot.errorsCount = (bot.errorsCount || 0) + 1;
-  } else if (finalLevel === "warn" || upper.includes("WARN")) {
-    finalLevel = "warn";
+  } else if (finalLevel === "warn") {
     bot.warningsCount = (bot.warningsCount || 0) + 1;
-  } else {
-    finalLevel = "info";
   }
 
   const entry = {
@@ -221,7 +243,6 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
       BOT_ID: bot.id,
       BOT_NAME: bot.name,
     };
-    // Prevent child bot health servers from colliding with main PORT (8000)
     delete childEnv.PORT;
 
     bot.manualStop = false;
@@ -258,13 +279,7 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
       stderrBuf += chunk.toString("utf8");
       const parts = stderrBuf.split(/\r?\n/);
       stderrBuf = parts.pop() || "";
-      for (const line of parts) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const isDiscordInfo =
-          trimmed.includes("[INFO ]") || trimmed.includes("[INFO]");
-        appendBotLog(bot, isDiscordInfo ? "info" : "error", line);
-      }
+      for (const line of parts) appendBotLog(bot, "info", line);
     });
 
     child.on("error", (err) => {
@@ -273,7 +288,7 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
 
     child.on("exit", (code, signal) => {
       if (stdoutBuf.trim()) appendBotLog(bot, "info", stdoutBuf);
-      if (stderrBuf.trim()) appendBotLog(bot, "error", stderrBuf);
+      if (stderrBuf.trim()) appendBotLog(bot, "info", stderrBuf);
 
       const nowMs = Date.now();
       bot.totalRunningMs = (bot.totalRunningMs || 0) + getCurrentRunningMs(bot, nowMs);
