@@ -38,8 +38,8 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*")
 const BASE_DIR = __dirname;
 const BOTS_ROOT = path.join(BASE_DIR, "runtime_bots");
 const SERVER_START_MS = Date.now();
-const MAX_LOG_LINES = 300;
-const MAX_HISTORY_POINTS = 60;
+const MAX_LOG_LINES = 250;
+const MAX_HISTORY_POINTS = 45;
 
 const firebaseConfig = {
   apiKey: process.env.FIREBASE_API_KEY || "AIzaSyB_BmiErFx8RHEZMElDS4S350tzliNzxXg",
@@ -56,30 +56,16 @@ const firebaseConfig = {
 const fbApp = initializeApp(firebaseConfig);
 const db = getFirestore(fbApp);
 
+// Only persistent bot configs/code/env are stored in Firestore
 const COL_BOTS = "clouskee_bots";
-const COL_SERVER = "clouskee_server";
-const COL_TELEMETRY = "clouskee_telemetry";
 
 // ============================================================================
-// 2. IN-MEMORY PROCESS & TELEMETRY STATE
+// 2. IN-MEMORY PROCESS & LIVE TELEMETRY STATE
 // ============================================================================
-/**
- * botId -> {
- *   id, name, runtime: 'python' | 'node', entryFile, code, env: {},
- *   status: 'Running' | 'Stopped' | 'Crashed',
- *   pid: number | null, restarts: number, errorsCount: number, warningsCount: number,
- *   startedAtMs: number | null, totalRunningMs: number, updatedAtMs: number,
- *   logs: Array<{ ts, level, line }>,
- *   child: ChildProcess | null,
- *   dirty: boolean, lastDbSyncMs: number, manualStop: boolean
- * }
- */
 const botsStore = new Map();
-
-const telemetryHistory = []; // { ts, label, cpuPercent, ramMb, ramPercent }
+const telemetryHistory = []; // In-memory ring buffer streamed live to WebSocket/API
 let lastCpuSample = getCpuTotals();
 let lastCleanMs = Date.now();
-let lastServerDbSyncMs = 0;
 
 // ============================================================================
 // 3. EXPRESS & WEBSOCKET SETUP
@@ -109,13 +95,12 @@ app.use(express.json({ limit: "2mb" }));
 app.use(
   rateLimit({
     windowMs: 60 * 1000,
-    max: 240,
+    max: 300,
     standardHeaders: true,
     legacyHeaders: false,
   })
 );
 
-// Optional API key guard (enabled if CONTROL_API_KEY env is configured)
 function authGuard(req, res, next) {
   if (!CONTROL_API_KEY) return next();
   const headerKey =
@@ -128,6 +113,7 @@ function authGuard(req, res, next) {
 }
 
 function broadcastEvent(type, payload) {
+  if (wss.clients.size === 0) return;
   const msg = JSON.stringify({ type, ts: new Date().toISOString(), payload });
   for (const client of wss.clients) {
     if (client.readyState === 1) {
@@ -141,7 +127,7 @@ function broadcastEvent(type, payload) {
 }
 
 // ============================================================================
-// 4. SYSTEM / CPU / RAM / UPTIME HELPERS
+// 4. LIVE SYSTEM / CPU / RAM / UPTIME HELPERS (STREAMED DIRECTLY TO WEB)
 // ============================================================================
 function getCpuTotals() {
   const cpus = os.cpus() || [];
@@ -179,9 +165,7 @@ function getCgroupMemoryLimitBytes() {
       // ignore
     }
   }
-  // Koyeb default 512MB fallback if host total is huge
-  const hostTotal = os.totalmem();
-  return Math.min(hostTotal, 512 * 1024 * 1024);
+  return Math.min(os.totalmem(), 512 * 1024 * 1024);
 }
 
 function computeSystemMetrics() {
@@ -198,7 +182,6 @@ function computeSystemMetrics() {
   const heapUsedBytes = memUsage.heapUsed || 0;
   const limitBytes = getCgroupMemoryLimitBytes();
 
-  // Estimate total active footprint (RSS + child approximations via /proc if Linux)
   let totalUsedBytes = rssBytes;
   if (process.platform === "linux") {
     let childrenRss = 0;
@@ -209,7 +192,7 @@ function computeSystemMetrics() {
           const m = statusTxt.match(/VmRSS:\s+(\d+)\s+kB/i);
           if (m) childrenRss += Number(m[1]) * 1024;
         } catch {
-          // process may have exited
+          // process exited
         }
       }
     }
@@ -226,6 +209,10 @@ function computeSystemMetrics() {
   const processUptimeSec = Math.floor(process.uptime());
   const now = new Date();
   const label = now.toTimeString().slice(0, 8);
+
+  const activeBotsCount = Array.from(botsStore.values()).filter(
+    (b) => b.status === "Running"
+  ).length;
 
   const point = {
     ts: now.toISOString(),
@@ -249,7 +236,10 @@ function computeSystemMetrics() {
     appName: APP_NAME,
     timestamp: point.ts,
     serverStartedAt: new Date(SERVER_START_MS).toISOString(),
+    serverStartedAtMs: SERVER_START_MS,
     processUptimeSec,
+    activeBotsCount,
+    totalBotsCount: botsStore.size,
     cpu: {
       percent: cpuPercent,
       cores: currentCpu.cores,
@@ -334,7 +324,6 @@ function appendBotLog(bot, level, rawLine) {
   }
 
   bot.updatedAtMs = Date.now();
-  bot.dirty = true;
 
   broadcastEvent("bot_log", {
     botId: bot.id,
@@ -350,9 +339,10 @@ function formatEnvFile(envObj = {}) {
     const key = String(k || "").trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
     const val = String(v ?? "").replace(/\r?\n/g, "");
-    const escaped = val.includes(" ") || val.includes("#") || val.includes('"')
-      ? `"${val.replace(/"/g, '\\"')}"`
-      : val;
+    const escaped =
+      val.includes(" ") || val.includes("#") || val.includes('"')
+        ? `"${val.replace(/"/g, '\\"')}"`
+        : val;
     lines.push(`${key}=${escaped}`);
   }
   return lines.join("\n") + (lines.length ? "\n" : "");
@@ -378,6 +368,7 @@ function serializeBot(bot, includeSensitiveEnv = false) {
 
   return {
     id: bot.id,
+    ownerUid: bot.ownerUid || null,
     name: bot.name,
     runtime: bot.runtime,
     entryFile: bot.entryFile,
@@ -413,7 +404,6 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
     const cmd = bot.runtime === "python" ? "python3" : "node";
     const args = bot.runtime === "python" ? ["-u", entry] : [entry];
 
-    // Inherit only minimal safe system env + bot's own .env values
     const childEnv = {
       PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
       HOME: dir,
@@ -492,13 +482,11 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
         );
       }
 
-      bot.dirty = true;
-      syncBotToFirebase(bot, true).catch(() => {});
+      syncBotToFirebase(bot).catch(() => {});
       broadcastEvent("bot_status", { bot: serializeBot(bot) });
     });
 
-    bot.dirty = true;
-    await syncBotToFirebase(bot, true);
+    await syncBotToFirebase(bot);
     broadcastEvent("bot_status", { bot: serializeBot(bot) });
     return bot;
   } catch (err) {
@@ -506,8 +494,7 @@ async function startBotProcess(bot, { isRestart = false } = {}) {
     bot.pid = null;
     bot.child = null;
     appendBotLog(bot, "error", `Failed to start bot: ${err.message}`);
-    bot.dirty = true;
-    await syncBotToFirebase(bot, true).catch(() => {});
+    await syncBotToFirebase(bot).catch(() => {});
     broadcastEvent("bot_status", { bot: serializeBot(bot) });
     return bot;
   }
@@ -556,42 +543,34 @@ async function stopBotProcess(bot, targetStatus = "Stopped") {
   bot.pid = null;
   bot.status = targetStatus;
   bot.updatedAtMs = Date.now();
-  bot.dirty = true;
-  await syncBotToFirebase(bot, true);
+  await syncBotToFirebase(bot);
   broadcastEvent("bot_status", { bot: serializeBot(bot) });
 }
 
 // ============================================================================
-// 7. FIREBASE PERSISTENCE & RAM/DISK CLEANUP
+// 7. FIREBASE BOT PERSISTENCE & RAM/DISK CLEANUP
 // ============================================================================
-async function syncBotToFirebase(bot, force = false) {
+async function syncBotToFirebase(bot) {
   const now = Date.now();
-  if (!force && (!bot.dirty || now - (bot.lastDbSyncMs || 0) < 15000)) {
-    return;
-  }
-
   const payload = {
     id: bot.id,
+    ownerUid: bot.ownerUid || null,
     name: bot.name,
     runtime: bot.runtime,
     entryFile: bot.entryFile,
     code: bot.code || "",
     env: bot.env && typeof bot.env === "object" ? bot.env : {},
-    status: bot.status === "Running" ? "Stopped" : bot.status, // persisted desired/last state
     lastKnownStatus: bot.status,
     restarts: bot.restarts || 0,
     errorsCount: bot.errorsCount || 0,
     warningsCount: bot.warningsCount || 0,
     totalRunningMs: getEffectiveUptimeMs(bot, now),
     uptimePercent30d: getUptimePercent30d(bot, now),
-    logs: bot.logs.slice(-100),
     updatedAtMs: now,
     updatedAt: serverTimestamp(),
   };
 
   await setDoc(doc(db, COL_BOTS, bot.id), payload, { merge: true });
-  bot.dirty = false;
-  bot.lastDbSyncMs = now;
 }
 
 async function loadBotsFromFirebase() {
@@ -603,6 +582,7 @@ async function loadBotsFromFirebase() {
     const runtime = data.runtime === "node" ? "node" : "python";
     const bot = {
       id,
+      ownerUid: data.ownerUid || null,
       name: data.name || id,
       runtime,
       entryFile: data.entryFile || getDefaultEntryFile(runtime),
@@ -616,51 +596,12 @@ async function loadBotsFromFirebase() {
       startedAtMs: null,
       totalRunningMs: Number(data.totalRunningMs || 0),
       updatedAtMs: Number(data.updatedAtMs || Date.now()),
-      logs: Array.isArray(data.logs) ? data.logs.slice(-MAX_LOG_LINES) : [],
+      logs: [],
       child: null,
-      dirty: false,
-      lastDbSyncMs: Date.now(),
       manualStop: true,
     };
     botsStore.set(id, bot);
     await writeBotFilesToDisk(bot).catch(() => {});
-  }
-}
-
-async function syncServerStateToFirebase(metrics) {
-  const now = Date.now();
-  if (now - lastServerDbSyncMs < 25000) return;
-  lastServerDbSyncMs = now;
-
-  try {
-    await setDoc(
-      doc(db, COL_SERVER, "koyeb_primary"),
-      {
-        appName: APP_NAME,
-        serverStartedAtMs: SERVER_START_MS,
-        serverStartedAt: new Date(SERVER_START_MS).toISOString(),
-        processUptimeSec: metrics.processUptimeSec,
-        cpuPercent: metrics.cpu.percent,
-        ramMb: metrics.memory.usedMb,
-        ramPercent: metrics.memory.percent,
-        activeBotsCount: Array.from(botsStore.values()).filter((b) => b.status === "Running")
-          .length,
-        totalBotsCount: botsStore.size,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    await setDoc(
-      doc(db, COL_TELEMETRY, "latest_series"),
-      {
-        points: telemetryHistory.slice(-30),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    console.error("[Firebase Telemetry Sync Warning]:", err.message);
   }
 }
 
@@ -686,8 +627,6 @@ async function removeDirContentsExcept(dirPath, keepNames = new Set()) {
 
 async function runPeriodicCleanup() {
   lastCleanMs = Date.now();
-
-  // 1. Trim per-bot in-memory log buffers & clean stray temp/cache files inside bot folders
   for (const bot of botsStore.values()) {
     if (bot.logs.length > MAX_LOG_LINES) {
       bot.logs.splice(0, bot.logs.length - MAX_LOG_LINES);
@@ -695,17 +634,10 @@ async function runPeriodicCleanup() {
     const dir = getBotDir(bot.id);
     const keep = new Set([bot.entryFile || getDefaultEntryFile(bot.runtime), ".env"]);
     await removeDirContentsExcept(dir, keep);
-    if (bot.dirty) {
-      await syncBotToFirebase(bot).catch(() => {});
-    }
   }
-
-  // 2. Trim telemetry history
   if (telemetryHistory.length > MAX_HISTORY_POINTS) {
     telemetryHistory.splice(0, telemetryHistory.length - MAX_HISTORY_POINTS);
   }
-
-  // 3. Trigger V8 GC if available (--expose-gc)
   if (typeof global.gc === "function") {
     try {
       global.gc();
@@ -732,12 +664,15 @@ app.get("/health", (req, res) => {
   });
 });
 
-// Dashboard overview + all bots + system metrics
-app.get("/api/overview", authGuard, async (req, res) => {
+app.get("/api/overview", authGuard, (req, res) => {
   const metrics = computeSystemMetrics();
-  await syncServerStateToFirebase(metrics);
+  const ownerUid = req.query.ownerUid ? String(req.query.ownerUid) : null;
+  const allBots = Array.from(botsStore.values());
+  const filteredBots = ownerUid
+    ? allBots.filter((b) => b.ownerUid === ownerUid)
+    : allBots;
 
-  const bots = Array.from(botsStore.values()).map((b) => serializeBot(b, false));
+  const bots = filteredBots.map((b) => serializeBot(b, false));
   const summary = {
     total: bots.length,
     running: bots.filter((b) => b.status === "Running").length,
@@ -752,9 +687,8 @@ app.get("/api/overview", authGuard, async (req, res) => {
   res.json({ ok: true, summary, system: metrics, bots });
 });
 
-app.get("/api/system/metrics", authGuard, async (req, res) => {
+app.get("/api/system/metrics", authGuard, (req, res) => {
   const metrics = computeSystemMetrics();
-  await syncServerStateToFirebase(metrics);
   res.json({ ok: true, system: metrics });
 });
 
@@ -764,13 +698,15 @@ app.post("/api/system/cleanup", authGuard, async (req, res) => {
   res.json({ ok: true, message: "Cleanup completed", system: metrics });
 });
 
-// List all bots
 app.get("/api/bots", authGuard, (req, res) => {
-  const bots = Array.from(botsStore.values()).map((b) => serializeBot(b, false));
+  const ownerUid = req.query.ownerUid ? String(req.query.ownerUid) : null;
+  const allBots = Array.from(botsStore.values());
+  const bots = (ownerUid ? allBots.filter((b) => b.ownerUid === ownerUid) : allBots).map((b) =>
+    serializeBot(b, false)
+  );
   res.json({ ok: true, bots });
 });
 
-// Get single bot (pass ?revealEnv=true if editing env values)
 app.get("/api/bots/:botId", authGuard, (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -778,10 +714,10 @@ app.get("/api/bots/:botId", authGuard, (req, res) => {
   res.json({ ok: true, bot: serializeBot(bot, revealEnv) });
 });
 
-// Create a new bot
+// Create a new bot (entryFile auto-assigned by runtime)
 app.post("/api/bots", authGuard, async (req, res) => {
   try {
-    const { name, runtime, entryFile, code, env, autoStart } = req.body || {};
+    const { name, runtime, code, env, autoStart, ownerUid } = req.body || {};
     const cleanName = String(name || "").trim();
     if (!cleanName) {
       return res.status(400).json({ ok: false, error: "Bot name is required" });
@@ -791,9 +727,10 @@ app.post("/api/bots", authGuard, async (req, res) => {
     const id = generateBotId();
     const bot = {
       id,
+      ownerUid: ownerUid ? String(ownerUid) : null,
       name: cleanName,
       runtime: rt,
-      entryFile: String(entryFile || "").trim() || getDefaultEntryFile(rt),
+      entryFile: getDefaultEntryFile(rt),
       code: typeof code === "string" ? code : "",
       env: env && typeof env === "object" && !Array.isArray(env) ? env : {},
       status: "Stopped",
@@ -806,15 +743,13 @@ app.post("/api/bots", authGuard, async (req, res) => {
       updatedAtMs: Date.now(),
       logs: [],
       child: null,
-      dirty: true,
-      lastDbSyncMs: 0,
       manualStop: true,
     };
 
     appendBotLog(bot, "info", `Created bot "${bot.name}" (${bot.id}) [${bot.runtime}]`);
     botsStore.set(bot.id, bot);
     await writeBotFilesToDisk(bot);
-    await syncBotToFirebase(bot, true);
+    await syncBotToFirebase(bot);
 
     if (autoStart) {
       await startBotProcess(bot, { isRestart: false });
@@ -828,20 +763,21 @@ app.post("/api/bots", authGuard, async (req, res) => {
   }
 });
 
-// Edit bot code / name / entryFile / env
+// Edit bot code / name / runtime / env
 app.put("/api/bots/:botId", authGuard, async (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
 
   try {
-    const { name, runtime, entryFile, code, env, restartIfRunning } = req.body || {};
+    const { name, runtime, code, env, restartIfRunning } = req.body || {};
     if (typeof name === "string" && name.trim()) bot.name = name.trim();
-    if (runtime === "python" || runtime === "node") bot.runtime = runtime;
-    if (typeof entryFile === "string" && entryFile.trim()) bot.entryFile = entryFile.trim();
+    if (runtime === "python" || runtime === "node") {
+      bot.runtime = runtime;
+      bot.entryFile = getDefaultEntryFile(runtime);
+    }
     if (typeof code === "string") bot.code = code;
 
     if (env && typeof env === "object" && !Array.isArray(env)) {
-      // Allow masked "••••••••" to keep existing value if sent unchanged
       const nextEnv = {};
       for (const [k, v] of Object.entries(env)) {
         const key = String(k || "").trim();
@@ -856,10 +792,9 @@ app.put("/api/bots/:botId", authGuard, async (req, res) => {
     }
 
     bot.updatedAtMs = Date.now();
-    bot.dirty = true;
     await writeBotFilesToDisk(bot);
     appendBotLog(bot, "info", "Bot configuration/code/env updated.");
-    await syncBotToFirebase(bot, true);
+    await syncBotToFirebase(bot);
 
     if (restartIfRunning && bot.status === "Running") {
       await stopBotProcess(bot, "Stopped");
@@ -874,7 +809,6 @@ app.put("/api/bots/:botId", authGuard, async (req, res) => {
   }
 });
 
-// Start bot
 app.post("/api/bots/:botId/start", authGuard, async (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -882,7 +816,6 @@ app.post("/api/bots/:botId/start", authGuard, async (req, res) => {
   res.json({ ok: true, bot: serializeBot(bot) });
 });
 
-// Stop bot
 app.post("/api/bots/:botId/stop", authGuard, async (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -890,7 +823,6 @@ app.post("/api/bots/:botId/stop", authGuard, async (req, res) => {
   res.json({ ok: true, bot: serializeBot(bot) });
 });
 
-// Restart bot
 app.post("/api/bots/:botId/restart", authGuard, async (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -899,7 +831,6 @@ app.post("/api/bots/:botId/restart", authGuard, async (req, res) => {
   res.json({ ok: true, bot: serializeBot(bot) });
 });
 
-// Redeploy bot (re-write files + clean temp + restart if running or start)
 app.post("/api/bots/:botId/redeploy", authGuard, async (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -915,7 +846,6 @@ app.post("/api/bots/:botId/redeploy", authGuard, async (req, res) => {
   res.json({ ok: true, bot: serializeBot(bot) });
 });
 
-// Delete bot
 app.delete("/api/bots/:botId", authGuard, async (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -929,7 +859,6 @@ app.delete("/api/bots/:botId", authGuard, async (req, res) => {
   res.json({ ok: true, deletedId: bot.id });
 });
 
-// Get / Clear per-bot console logs
 app.get("/api/bots/:botId/logs", authGuard, (req, res) => {
   const bot = botsStore.get(req.params.botId);
   if (!bot) return res.status(404).json({ ok: false, error: "Bot not found" });
@@ -953,14 +882,13 @@ app.post("/api/bots/:botId/logs/clear", authGuard, async (req, res) => {
   bot.logs = [];
   bot.errorsCount = 0;
   bot.warningsCount = 0;
-  bot.dirty = true;
-  await syncBotToFirebase(bot, true);
+  await syncBotToFirebase(bot);
   broadcastEvent("bot_logs_cleared", { botId: bot.id });
   res.json({ ok: true, botId: bot.id });
 });
 
 // ============================================================================
-// 9. PROCESS-LEVEL ERROR CONTAINMENT & BACKGROUND LOOPS
+// 9. PROCESS-LEVEL ERROR CONTAINMENT & LIVE WEBSOCKET STREAM
 // ============================================================================
 process.on("uncaughtException", (err) => {
   console.error("[Server uncaughtException - contained]:", err);
@@ -975,7 +903,7 @@ async function shutdownGracefully() {
   for (const bot of botsStore.values()) {
     try {
       await stopBotProcess(bot, "Stopped");
-      await syncBotToFirebase(bot, true);
+      await syncBotToFirebase(bot);
     } catch {
       // ignore
     }
@@ -988,21 +916,35 @@ async function shutdownGracefully() {
 process.on("SIGTERM", shutdownGracefully);
 process.on("SIGINT", shutdownGracefully);
 
+// Send initial metrics immediately when a WebSocket client connects
+wss.on("connection", (ws) => {
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "system_metrics",
+        ts: new Date().toISOString(),
+        payload: { system: computeSystemMetrics() },
+      })
+    );
+  } catch {
+    // ignore
+  }
+});
+
 (async () => {
   await loadBotsFromFirebase().catch((err) => {
     console.error("[Firebase Initial Load Error]:", err.message);
   });
 
-  // Prime first telemetry point & sync
-  const initialMetrics = computeSystemMetrics();
-  await syncServerStateToFirebase(initialMetrics);
+  computeSystemMetrics();
 
-  // Sample CPU/RAM every 10s
-  setInterval(async () => {
-    const m = computeSystemMetrics();
-    await syncServerStateToFirebase(m);
-    broadcastEvent("system_metrics", { system: m });
-  }, 10000);
+  // Stream live CPU/RAM/Uptime directly to connected WebSocket clients every 5s (no Firestore writes)
+  setInterval(() => {
+    if (wss.clients.size > 0) {
+      const m = computeSystemMetrics();
+      broadcastEvent("system_metrics", { system: m });
+    }
+  }, 5000);
 
   // Clean temp/cache/log bloat every 5 minutes
   setInterval(() => {
