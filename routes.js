@@ -1,11 +1,9 @@
 const express = require("express");
 const fsp = require("fs/promises");
 const path = require("path");
-const { APP_NAME, BOTS_ROOT } = require("./config");
-const { computeSystemMetrics } = require("./telemetry");
+const { APP_NAME, BOTS_ROOT, SERVER_START_MS } = require("./config");
 const {
   botsStore,
-  getLastCleanMs,
   generateBotId,
   getDefaultEntryFile,
   appendBotLog,
@@ -17,6 +15,21 @@ const {
   runPeriodicCleanup,
   deleteBotFromDb,
 } = require("./botEngine");
+
+function buildServerStatus() {
+  const uptimeSec = Math.floor(process.uptime());
+  const activeBotsCount = Array.from(botsStore.values()).filter((b) => b.status === "Running").length;
+  return {
+    appName: APP_NAME,
+    status: "online",
+    serverStartedAt: new Date(SERVER_START_MS).toISOString(),
+    processUptimeSec: uptimeSec,
+    uptimeSec,
+    activeBotsCount,
+    totalBotsCount: botsStore.size,
+    timestamp: new Date().toISOString(),
+  };
+}
 
 function createRouter({ authGuard, broadcastEvent }) {
   const router = express.Router();
@@ -36,7 +49,6 @@ function createRouter({ authGuard, broadcastEvent }) {
   });
 
   router.get("/api/overview", authGuard, (req, res) => {
-    const metrics = computeSystemMetrics(botsStore, getLastCleanMs());
     const ownerUid = req.query.ownerUid ? String(req.query.ownerUid) : null;
     const allBots = Array.from(botsStore.values());
     const filteredBots = ownerUid
@@ -55,18 +67,16 @@ function createRouter({ authGuard, broadcastEvent }) {
       totalWarnings: bots.reduce((acc, b) => acc + (b.warningsCount || 0), 0),
     };
 
-    res.json({ ok: true, summary, system: metrics, bots });
+    res.json({ ok: true, summary, server: buildServerStatus(), bots });
   });
 
   router.get("/api/system/metrics", authGuard, (req, res) => {
-    const metrics = computeSystemMetrics(botsStore, getLastCleanMs());
-    res.json({ ok: true, system: metrics });
+    res.json({ ok: true, server: buildServerStatus() });
   });
 
   router.post("/api/system/cleanup", authGuard, async (req, res) => {
     await runPeriodicCleanup();
-    const metrics = computeSystemMetrics(botsStore, getLastCleanMs());
-    res.json({ ok: true, message: "Cleanup completed", system: metrics });
+    res.json({ ok: true, message: "Cleanup completed", server: buildServerStatus() });
   });
 
   router.get("/api/bots", authGuard, (req, res) => {
@@ -259,4 +269,4 @@ function createRouter({ authGuard, broadcastEvent }) {
   return router;
 }
 
-module.exports = { createRouter };
+module.exports = { createRouter, buildServerStatus };
