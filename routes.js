@@ -4,6 +4,7 @@ const path = require("path");
 const { APP_NAME, BOTS_ROOT, SERVER_START_MS } = require("./config");
 const {
   botsStore,
+  getLastCleanMs,
   generateBotId,
   getDefaultEntryFile,
   appendBotLog,
@@ -27,6 +28,7 @@ function buildServerStatus() {
     uptimeSec,
     activeBotsCount,
     totalBotsCount: botsStore.size,
+    lastCleanupAt: new Date(getLastCleanMs()).toISOString(),
     timestamp: new Date().toISOString(),
   };
 }
