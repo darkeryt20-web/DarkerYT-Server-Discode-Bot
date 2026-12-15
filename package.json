@@ -1,18 +1,27 @@
 {
-  "name": "clouskee-js-bot-controller",
-  "version": "1.0.0",
-  "description": "Dynamic Discord bot controller on Koyeb",
+  "name": "clouskee-discord-bot-hosting",
+  "version": "2.0.0",
+  "description": "Clouskee Discord Bot Hosting - Node.js & Python multi-bot control panel and runner",
   "main": "server.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "health": "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || 8000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.45.0",
-    "axios": "^1.7.7",
+    "@supabase/supabase-js": "^2.49.1",
+    "axios": "^1.7.9",
     "cors": "^2.8.5",
-    "discord.js": "^14.16.3",
-    "dotenv": "^16.4.5",
-    "express": "^4.21.1",
-    "firebase": "^10.14.1"
+    "discord.js": "^14.28.1",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "firebase": "^11.2.0",
+    "helmet": "^8.0.0",
+    "node-cron": "^3.0.3",
+    "uuid": "^11.0.5",
+    "ws": "^8.18.0"
   }
 }
