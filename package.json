@@ -1,6 +1,6 @@
 {
   "name": "clouskee-discord-bot-hosting",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Clouskee Discord Bot Hosting - Node.js & Python multi-bot control panel and runner",
   "main": "server.js",
   "engines": {
